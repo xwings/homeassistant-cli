@@ -2,11 +2,16 @@
 """Home Assistant CLI - Control smart home devices via the Home Assistant REST API."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.request
 import urllib.error
+import uuid
+from urllib.parse import urlencode, urlparse
 
 
 def get_config(args):
@@ -65,6 +70,196 @@ def print_json(data):
     print(json.dumps(data, indent=2))
 
 
+def utc_now_iso():
+    """Return a portable ISO-8601 UTC timestamp."""
+    return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def classify_camera_source(state):
+    """Classify whether a camera entity exposes current or recorded media."""
+    attrs = state.get('attributes') or {}
+    stream_address = attrs.get('stream_address') or ''
+    parsed = urlparse(stream_address) if stream_address else None
+    stream_host = (parsed.hostname or '').lower() if parsed else ''
+    stream_path = (parsed.path or '').lower() if parsed else ''
+    known_xiaomi_event_url = (
+        (
+            stream_host == 'smartcamera.api.io.mi.com'
+            or stream_host.endswith('.smartcamera.api.io.mi.com')
+        )
+        and ('/common/app/m3u8' in stream_path or '/alarm/' in stream_path)
+    )
+
+    if known_xiaomi_event_url:
+        return {
+            'source_kind': 'event_cache',
+            'capture_allowed': False,
+            'reason': 'Camera media is backed by recorded motion-event footage.',
+        }
+
+    # Home Assistant's CameraEntityFeature.STREAM bit is 2. A camera that does
+    # not explicitly advertise it is not safe to describe as a live source.
+    try:
+        supported_features = int(attrs.get('supported_features') or 0)
+    except (TypeError, ValueError):
+        supported_features = 0
+    if supported_features & 2:
+        return {
+            'source_kind': 'live',
+            'capture_allowed': True,
+            'reason': 'Camera explicitly advertises Home Assistant live-stream support.',
+        }
+
+    return {
+        'source_kind': 'unverified',
+        'capture_allowed': False,
+        'reason': 'Home Assistant does not expose a verifiable live stream for this entity.',
+    }
+
+
+def camera_source_report(state):
+    """Build a redacted camera-source report suitable for automation."""
+    attrs = state.get('attributes') or {}
+    report = {
+        'entity_id': state.get('entity_id'),
+        'state': state.get('state'),
+        'friendly_name': attrs.get('friendly_name'),
+        'inspected_at': utc_now_iso(),
+    }
+    report.update(classify_camera_source(state))
+    if attrs.get('motion_video_time'):
+        report['event_time'] = attrs.get('motion_video_time')
+    if attrs.get('motion_video_type'):
+        report['event_type'] = attrs.get('motion_video_type')
+    return report
+
+
+def refresh_camera_state(server, token, entity_id):
+    """Ask Home Assistant to refresh an entity before inspecting its source."""
+    api_request(
+        server,
+        token,
+        '/api/services/homeassistant/update_entity',
+        method='POST',
+        data={'entity_id': entity_id},
+    )
+    return api_request(server, token, f"/api/states/{entity_id}")
+
+
+def require_new_output_path(output):
+    """Validate an output path without ever overwriting an older capture."""
+    output = os.path.abspath(output)
+    parent = os.path.dirname(output)
+    if not os.path.isdir(parent):
+        raise RuntimeError(f"Output directory does not exist: {parent}")
+    if os.path.lexists(output):
+        raise RuntimeError(f"Refusing to overwrite existing capture: {output}")
+    return output
+
+
+def publish_new_capture(temporary, output):
+    """Atomically publish a capture only when the output name is still unused."""
+    try:
+        os.link(temporary, output)
+    except FileExistsError:
+        raise RuntimeError(f"Refusing to overwrite existing capture: {output}")
+    except OSError as exc:
+        raise RuntimeError(f"Could not publish camera capture: {exc}")
+    try:
+        os.unlink(temporary)
+    except OSError as exc:
+        raise RuntimeError(f"Camera capture was published but cleanup failed: {exc}")
+
+
+def camera_stream_input(server, token, entity_id):
+    """Build a cache-busted authenticated Home Assistant camera stream input."""
+    query = urlencode({'_ha_cli_nonce': uuid.uuid4().hex})
+    url = f"{server}/api/camera_proxy_stream/{entity_id}?{query}"
+    headers = (
+        f"Authorization: Bearer {token}\r\n"
+        "Cache-Control: no-cache, no-store, max-age=0\r\n"
+        "Pragma: no-cache\r\n"
+    )
+    return url, headers
+
+
+def write_live_snapshot(server, token, entity_id, output):
+    """Extract one frame from a camera that passed live-source validation."""
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        raise RuntimeError('ffmpeg is required for camera snapshot capture.')
+    suffix = os.path.splitext(output)[1] or '.jpg'
+    temporary = os.path.join(
+        os.path.dirname(output), f".ha-camera-{uuid.uuid4().hex}{suffix}"
+    )
+    url, headers = camera_stream_input(server, token, entity_id)
+    command = [
+        ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+        '-headers', headers, '-i', url, '-frames:v', '1', '-q:v', '2',
+        '-y', temporary,
+    ]
+    try:
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('Current snapshot timed out.')
+        if result.returncode != 0:
+            raise RuntimeError('Current snapshot failed.')
+        if not os.path.exists(temporary) or os.path.getsize(temporary) < 1024:
+            raise RuntimeError('Current snapshot was empty or unexpectedly small.')
+        publish_new_capture(temporary, output)
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def write_live_recording(server, token, entity_id, output, duration):
+    """Record a camera stream after it passed source validation."""
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        raise RuntimeError('ffmpeg is required for camera video capture.')
+    suffix = os.path.splitext(output)[1] or '.mp4'
+    temporary = os.path.join(
+        os.path.dirname(output), f".ha-camera-{uuid.uuid4().hex}{suffix}"
+    )
+    url, headers = camera_stream_input(server, token, entity_id)
+    command = [
+        ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+        '-headers', headers, '-i', url, '-t', str(duration), '-an',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart', '-y', temporary,
+    ]
+    try:
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=duration + 30,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('Live recording timed out.')
+        if result.returncode != 0:
+            raise RuntimeError('Live recording failed.')
+        if not os.path.exists(temporary) or os.path.getsize(temporary) < 4096:
+            raise RuntimeError('Live recording was empty or unexpectedly small.')
+        publish_new_capture(temporary, output)
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
 # --- Command handlers ---
 
 def cmd_check(args):
@@ -104,6 +299,56 @@ def cmd_state(args):
     server, token = get_config(args)
     result = api_request(server, token, f"/api/states/{args.entity_id}")
     print_json(result)
+
+
+def cmd_camera(args):
+    server, token = get_config(args)
+    if args.action in ('snapshot', 'record') and not args.output:
+        print("Error: --output is required for camera snapshot/record.", file=sys.stderr)
+        sys.exit(1)
+    if args.action == 'record' and not 1 <= args.duration <= 3600:
+        print("Error: --duration must be between 1 and 3600 seconds.", file=sys.stderr)
+        sys.exit(1)
+    state = refresh_camera_state(server, token, args.entity_id)
+    report = camera_source_report(state)
+
+    if args.action == 'source':
+        print_json(report)
+        return
+
+    if not report['capture_allowed']:
+        print_json(report)
+        print(
+            "Error: Refusing camera capture because the source is not verified live. "
+            "No media file was created.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    try:
+        output = require_new_output_path(args.output)
+        started_at = utc_now_iso()
+        if args.action == 'snapshot':
+            write_live_snapshot(server, token, args.entity_id, output)
+            capture_kind = 'current_snapshot'
+        elif args.action == 'record':
+            write_live_recording(server, token, args.entity_id, output, args.duration)
+            capture_kind = 'live_recording'
+        else:
+            raise RuntimeError(f"Unsupported camera action: {args.action}")
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print_json({
+        'entity_id': args.entity_id,
+        'capture_kind': capture_kind,
+        'source_kind': report['source_kind'],
+        'started_at': started_at,
+        'completed_at': utc_now_iso(),
+        'output': output,
+        'bytes': os.path.getsize(output),
+    })
 
 
 def cmd_areas(args):
@@ -504,6 +749,14 @@ def build_parser():
     p = sub.add_parser('state', help='Get entity state')
     p.add_argument('entity_id', help='Entity ID (e.g. light.living_room)')
 
+    # camera
+    p = sub.add_parser('camera', help='Inspect or capture verified-live camera media')
+    p.add_argument('action', choices=['source', 'snapshot', 'record'])
+    p.add_argument('entity_id', help='Camera entity ID')
+    p.add_argument('--output', '-o', help='New output file (required for snapshot/record)')
+    p.add_argument('--duration', '-d', type=int, default=10,
+                   help='Recording duration in seconds (default: 10)')
+
     # areas
     sub.add_parser('areas', help='List all areas')
 
@@ -669,6 +922,7 @@ def main():
         'check': cmd_check,
         'entities': cmd_entities,
         'state': cmd_state,
+        'camera': cmd_camera,
         'areas': cmd_areas,
         'area-entities': cmd_area_entities,
         'area-of': cmd_area_of,

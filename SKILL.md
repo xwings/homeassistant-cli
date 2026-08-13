@@ -1,17 +1,17 @@
 ---
 name: py-homeassistant-cli
 description: >
-  Tiny and short Python CLI tool to control Home Assistant devices and automations via the REST API. 
-  No external dependencies — uses only Python 3.6+ standard library.
+  Tiny Python CLI to inspect and control Home Assistant devices, automations, and cameras via the REST API.
+  Camera commands reject cached alert footage and capture only sources verified as live.
 license: MIT
 homepage: https://github.com/xwings/py-homeassistant-cli
-compatibility: Requires Python 3.6+. Network access to Home Assistant instance.
+compatibility: Requires Python 3.6+ and network access to Home Assistant. Camera video recording also requires ffmpeg.
 metadata: {"author": "xwings", "openclaw": { env: ["HA_URL", "HA_TOKEN"],"bins": ["python3 {baseDir}/scripts/homeassistant-cli.py"]}}
 ---
 
 # Home Assistant Skill
 
-Control smart home devices via the Home Assistant REST API using the Python CLI tool at `{baseDir}/scripts/homeassistant-cli.py`. No external dependencies — uses only Python standard library.
+Control smart home devices via the Home Assistant REST API using the Python CLI tool at `{baseDir}/scripts/homeassistant-cli.py`. Core commands use only the Python standard library; camera video recording also requires `ffmpeg`.
 
 ## Setup
 
@@ -52,6 +52,18 @@ dashboard                                      # Quick overview: lights on, door
 presence [--trackers]                          # Who is home (--trackers for device trackers)
 weather [--forecast daily|hourly] [-e entity]  # Current weather or forecast
 ```
+
+### Cameras
+
+```bash
+camera source <entity_id>                                  # Classify source as live, event_cache, or unverified
+camera snapshot <entity_id> --output /new/path/image.jpg   # Fetch a current image only from a verified-live source
+camera record <entity_id> --duration 10 --output /new/path/video.mp4
+```
+
+Always run `camera source` immediately before camera capture or upload. Each camera command first asks Home Assistant to refresh the entity. Camera capture is fail-closed: the command exits with status 2 and creates no file when Home Assistant exposes recorded alert media or cannot verify a live source. It never follows Xiaomi/Mi Home `stream_address` event URLs and never overwrites an existing output file.
+
+Do not use `state` output, `entity_picture`, `/api/camera_proxy`, `/api/camera_proxy_stream`, or a generic `camera.record` service call to bypass this gate. Those Home Assistant paths may proxy the same latest motion-event clip. Treat `motion_video_time`, `motion_video_type`, and Xiaomi `business.smartcamera.api.io.mi.com/common/app/m3u8` URLs as alert metadata/cache, not the current view.
 
 ### Device Control
 
@@ -164,3 +176,4 @@ tesla automations    # List Tesla-related entities
 - Test entity IDs with `entities --domain` first
 - Use `service` command for any operation not covered by dedicated commands
 - Service calls return JSON arrays of affected entity states; errors print to stderr
+- Never label camera media as live unless a `camera snapshot` or `camera record` command succeeded for that invocation

@@ -1,6 +1,6 @@
 # py-homeassistant-cli
 
-A Python CLI tool to control Home Assistant devices and automations via the REST API. No external dependencies — uses only Python 3.6+ standard library.
+A Python CLI tool to control Home Assistant devices and automations via the REST API. Core commands use only Python 3.6+ standard library; camera video recording also requires `ffmpeg`.
 
 ## Setup
 
@@ -43,6 +43,7 @@ python3 scripts/homeassistant-cli.py light --help
 | `check` | Check API connectivity |
 | `entities` | List entities (`--domain light` to filter) |
 | `state` | Get entity state |
+| `camera` | Inspect or capture verified-live camera media (rejects event cache) |
 | `areas` / `floors` | List areas and floors |
 | `area-entities` / `area-of` | Area-entity lookups |
 | `dashboard` | Quick overview of active devices |
@@ -91,6 +92,10 @@ python3 scripts/homeassistant-cli.py notify send mobile_app_phone "Front door op
 
 # Call any service with custom data
 python3 scripts/homeassistant-cli.py service light turn_off --data '{"entity_id": ["light.room1", "light.room2"]}'
+
+# Refresh and inspect the source before capturing; alert/event-backed cameras are rejected
+python3 scripts/homeassistant-cli.py camera source camera.front_door
+python3 scripts/homeassistant-cli.py camera record camera.front_door --duration 10 --output /tmp/front-door.mp4
 ```
 
 ## License
