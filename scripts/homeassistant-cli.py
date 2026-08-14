@@ -2,12 +2,14 @@
 """Home Assistant CLI - Control smart home devices via the Home Assistant REST API."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import urllib.error
 import uuid
@@ -56,6 +58,28 @@ def api_request(server, token, path, method='GET', data=None):
         sys.exit(1)
 
 
+def try_api_request(server, token, path, method='GET', data=None):
+    """Best-effort API request that returns None instead of exiting on failure."""
+    url = f"{server}{path}"
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Content-Type': 'application/json',
+    }
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            content = resp.read().decode()
+    except (urllib.error.URLError, OSError):
+        return None
+    if not content:
+        return None
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        return content.strip()
+
+
 def call_service(server, token, domain, service, data):
     """Call a Home Assistant service."""
     result = api_request(server, token, f"/api/services/{domain}/{service}", method='POST', data=data)
@@ -73,6 +97,147 @@ def print_json(data):
 def utc_now_iso():
     """Return a portable ISO-8601 UTC timestamp."""
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+DEFAULT_ALERT_MAX_AGE_SECONDS = 900
+
+# Alert clips are re-encoded for portability: these cameras emit HEVC at up to
+# 4K with a frame rate that varies between segments, which many players reject.
+DEFAULT_CLIP_MAX_WIDTH = 1280
+MAX_EVENT_SEGMENTS = 60
+
+# Tolerance for small clock differences between Home Assistant and this host.
+# An alert dated further into the future than this is not trusted.
+MAX_CLOCK_SKEW_SECONDS = 300
+
+EVENT_TIME_FORMATS = (
+    '%Y-%m-%d %H:%M:%S.%f',
+    '%Y-%m-%d %H:%M:%S',
+    '%Y-%m-%dT%H:%M:%S.%f',
+    '%Y-%m-%dT%H:%M:%S',
+)
+
+_TIMEZONE_CACHE = {}
+
+
+def resolve_ha_timezone(server, token):
+    """Resolve the timezone Home Assistant uses for naive device timestamps.
+
+    Xiaomi/Mi Home reports `motion_video_time` as a local wall-clock string with
+    no offset, so an alert's age cannot be computed without this.
+    """
+    if server in _TIMEZONE_CACHE:
+        return _TIMEZONE_CACHE[server]
+
+    resolved = None
+    config = try_api_request(server, token, '/api/config')
+    zone_name = (config or {}).get('time_zone') if isinstance(config, dict) else None
+    if zone_name:
+        try:
+            from zoneinfo import ZoneInfo
+            resolved = ZoneInfo(zone_name)
+        except Exception:
+            resolved = None
+
+    if resolved is None:
+        # Fallback for hosts without zoneinfo: ask Home Assistant for its own
+        # current UTC offset. Accurate except across a DST transition.
+        offset = try_api_request(
+            server, token, '/api/template', method='POST',
+            data={'template': '{{ now().utcoffset().total_seconds() }}'},
+        )
+        try:
+            resolved = timezone(timedelta(seconds=float(offset)))
+        except (TypeError, ValueError):
+            resolved = None
+
+    _TIMEZONE_CACHE[server] = resolved
+    return resolved
+
+
+def parse_event_timestamp(raw, tzinfo):
+    """Parse a device alert timestamp, attaching HA's timezone when it is naive."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    parsed = None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in EVENT_TIME_FORMATS:
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        if tzinfo is None:
+            return None
+        parsed = parsed.replace(tzinfo=tzinfo)
+    return parsed
+
+
+def alert_freshness(state, tzinfo=None,
+                    max_age_seconds=DEFAULT_ALERT_MAX_AGE_SECONDS):
+    """Report how old a camera's latest motion-alert recording is.
+
+    Fails closed: an alert whose age cannot be established is never fresh, so a
+    caller filtering on `event_is_fresh` can never resurface stale footage.
+    """
+    attrs = state.get('attributes') or {}
+    report = {
+        'max_age_seconds': max_age_seconds,
+        'event_is_fresh': False,
+    }
+    if attrs.get('motion_video_type'):
+        report['event_type'] = attrs.get('motion_video_type')
+
+    raw = attrs.get('motion_video_time')
+    if not raw:
+        report['age_confidence'] = 'no_event'
+        report['event_freshness_reason'] = (
+            'Home Assistant reports no motion-alert recording for this camera.'
+        )
+        return report
+
+    report['event_time_reported'] = raw
+    event_time = parse_event_timestamp(raw, tzinfo)
+    if event_time is None:
+        report['age_confidence'] = 'unresolved'
+        report['event_freshness_reason'] = (
+            'Could not resolve the alert timestamp to an absolute time; '
+            'treating it as stale.'
+        )
+        return report
+
+    age = (datetime.now(timezone.utc) - event_time).total_seconds()
+    report['event_time_utc'] = (
+        event_time.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+    )
+    report['event_age_seconds'] = round(age, 3)
+
+    if age < -MAX_CLOCK_SKEW_SECONDS:
+        report['age_confidence'] = 'clock_skew'
+        report['event_freshness_reason'] = (
+            'Alert timestamp is in the future; treating it as stale.'
+        )
+        return report
+
+    report['age_confidence'] = 'resolved'
+    report['event_is_fresh'] = age <= max_age_seconds
+    if report['event_is_fresh']:
+        report['event_freshness_reason'] = (
+            f'Alert recorded {int(max(age, 0))}s ago, '
+            f'within the {max_age_seconds}s window.'
+        )
+    else:
+        report['event_freshness_reason'] = (
+            f'Alert recorded {int(age)}s ago, '
+            f'older than the {max_age_seconds}s window.'
+        )
+    return report
 
 
 def classify_camera_source(state):
@@ -178,7 +343,8 @@ def live_parent_entity_id(state):
     return None
 
 
-def camera_source_report(state):
+def camera_source_report(state, tzinfo=None,
+                         max_age_seconds=DEFAULT_ALERT_MAX_AGE_SECONDS):
     """Build a redacted camera-source report suitable for automation."""
     attrs = state.get('attributes') or {}
     report = {
@@ -188,19 +354,17 @@ def camera_source_report(state):
         'inspected_at': utc_now_iso(),
     }
     report.update(classify_camera_source(state))
-    if attrs.get('motion_video_time'):
-        report['event_time'] = attrs.get('motion_video_time')
-    if attrs.get('motion_video_type'):
-        report['event_type'] = attrs.get('motion_video_type')
+    report.update(alert_freshness(state, tzinfo, max_age_seconds))
     parent_entity_id = live_parent_entity_id(state)
     if parent_entity_id:
         report['live_candidate_entity_id'] = parent_entity_id
     return report
 
 
-def resolve_camera_capture_source(server, token, state):
+def resolve_camera_capture_source(server, token, state, tzinfo=None,
+                                  max_age_seconds=DEFAULT_ALERT_MAX_AGE_SECONDS):
     """Use a declared live parent instead of a Xiaomi motion-event subcamera."""
-    report = camera_source_report(state)
+    report = camera_source_report(state, tzinfo, max_age_seconds)
     if report['capture_allowed']:
         return state, report
 
@@ -209,7 +373,7 @@ def resolve_camera_capture_source(server, token, state):
         return state, report
 
     parent_state = refresh_camera_state(server, token, parent_entity_id)
-    parent_report = camera_source_report(parent_state)
+    parent_report = camera_source_report(parent_state, tzinfo, max_age_seconds)
     if not parent_report['capture_allowed']:
         report['live_candidate_source_kind'] = parent_report['source_kind']
         report['live_candidate_reason'] = parent_report['reason']
@@ -268,6 +432,147 @@ def camera_stream_input(server, token, entity_id, stream_address=None):
         "Pragma: no-cache\r\n"
     )
     return url, headers
+
+
+def hls_compat_flags():
+    """Flags letting ffmpeg read Xiaomi HLS segments that lack a file extension.
+
+    Probed rather than assumed, because option names differ across ffmpeg builds.
+    """
+    if hls_compat_flags._cache is not None:
+        return list(hls_compat_flags._cache)
+    ffmpeg = shutil.which('ffmpeg')
+    supported = ''
+    if ffmpeg:
+        try:
+            probe = subprocess.run(
+                [ffmpeg, '-hide_banner', '-h', 'demuxer=hls'],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            supported = probe.stdout.decode('utf-8', 'replace')
+        except (OSError, subprocess.TimeoutExpired):
+            supported = ''
+    flags = ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
+    for option, value in (('allowed_extensions', 'ALL'),
+                          ('allowed_segment_extensions', 'ALL'),
+                          ('extension_picky', '0')):
+        if f'-{option}' in supported:
+            flags.extend([f'-{option}', value])
+    hls_compat_flags._cache = flags
+    return list(flags)
+
+
+hls_compat_flags._cache = None
+
+
+def fetch_event_playlist(address):
+    """Download and parse a Xiaomi alert playlist into its key line and segments."""
+    request = urllib.request.Request(address, headers={'User-Agent': 'okhttp'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            body = resp.read().decode('utf-8', 'replace')
+    except (urllib.error.URLError, OSError):
+        raise RuntimeError('Could not download the alert recording playlist.')
+
+    key_match = re.search(r'#EXT-X-KEY:([^\n]+)', body)
+    segments = re.findall(r'#EXTINF:([\d.]+)\s*\n(https?://\S+)', body)
+    if not segments:
+        raise RuntimeError('Alert recording playlist contained no media segments.')
+    if len(segments) > MAX_EVENT_SEGMENTS:
+        raise RuntimeError(
+            f'Alert recording has {len(segments)} segments, '
+            f'more than the {MAX_EVENT_SEGMENTS} allowed.'
+        )
+    key_line = key_match.group(1).strip() if key_match else None
+    return key_line, [(duration, url) for duration, url in segments]
+
+
+def write_event_clip(address, output, max_width=DEFAULT_CLIP_MAX_WIDTH,
+                     include_audio=True):
+    """Assemble the camera's latest motion-alert recording into one file.
+
+    Each Xiaomi segment is a standalone MP4 with its own moov atom, so ffmpeg
+    cannot read the playlist in one pass -- it silently stops after the first
+    segment. Segments are therefore pulled individually, then concatenated and
+    re-encoded once to H.264/AAC, which also normalizes the variable frame rate
+    these cameras emit between segments.
+    """
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        raise RuntimeError('ffmpeg is required for alert clip capture.')
+
+    key_line, segments = fetch_event_playlist(address)
+    playlist_duration = sum(float(duration) for duration, _ in segments)
+    flags = hls_compat_flags()
+    workspace = tempfile.mkdtemp(prefix='.ha-camera-', dir=os.path.dirname(output))
+    suffix = os.path.splitext(output)[1] or '.mp4'
+    temporary = os.path.join(
+        os.path.dirname(output), f".ha-camera-{uuid.uuid4().hex}{suffix}"
+    )
+    try:
+        parts = []
+        for index, (duration, segment_url) in enumerate(segments):
+            playlist_path = os.path.join(workspace, f'segment-{index}.m3u8')
+            with open(playlist_path, 'w') as handle:
+                handle.write('#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:35\n')
+                handle.write(f'#EXT-X-MEDIA-SEQUENCE:{index}\n')
+                if key_line:
+                    handle.write(f'#EXT-X-KEY:{key_line}\n')
+                handle.write(f'#EXTINF:{duration}\n{segment_url}\n#EXT-X-ENDLIST\n')
+            part = os.path.join(workspace, f'segment-{index}.mp4')
+            try:
+                result = subprocess.run(
+                    [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error']
+                    + flags + ['-i', playlist_path, '-c', 'copy', '-y', part],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'Alert segment {index} timed out.')
+            if result.returncode == 0 and os.path.exists(part) \
+                    and os.path.getsize(part) > 1024:
+                parts.append(part)
+
+        if not parts:
+            raise RuntimeError('No alert segments could be downloaded.')
+
+        concat_list = os.path.join(workspace, 'segments.txt')
+        with open(concat_list, 'w') as handle:
+            for part in parts:
+                handle.write("file '%s'\n" % part.replace("'", r"'\''"))
+
+        command = [
+            ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+            '-fflags', '+genpts', '-f', 'concat', '-safe', '0', '-i', concat_list,
+            '-vf', f'scale={max_width}:-2:force_original_aspect_ratio=decrease,fps=15',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+            '-pix_fmt', 'yuv420p',
+        ]
+        command.extend(['-an'] if not include_audio else ['-c:a', 'aac', '-b:a', '64k'])
+        command.extend(['-movflags', '+faststart', '-y', temporary])
+        try:
+            result = subprocess.run(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('Alert clip assembly timed out.')
+        if result.returncode != 0:
+            raise RuntimeError('Alert clip assembly failed.')
+        if not os.path.exists(temporary) or os.path.getsize(temporary) < 4096:
+            raise RuntimeError('Alert clip was empty or unexpectedly small.')
+
+        publish_new_capture(temporary, output)
+        return {
+            'segments_downloaded': len(parts),
+            'segments_total': len(segments),
+            'playlist_duration_seconds': round(playlist_duration, 3),
+        }
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def write_live_snapshot(server, token, entity_id, output, stream_address=None):
@@ -396,23 +701,139 @@ def cmd_state(args):
     print_json(result)
 
 
+def camera_entity_ids(server, token):
+    """List every camera entity Home Assistant exposes."""
+    states = api_request(server, token, "/api/states") or []
+    return sorted(
+        entity['entity_id'] for entity in states
+        if str(entity.get('entity_id', '')).startswith('camera.')
+    )
+
+
+def event_clip_address(state):
+    """Return the alert-recording address for a camera, if it exposes one."""
+    attrs = state.get('attributes') or {}
+    for key, value in attrs.items():
+        if (key == 'stream_address' or key.endswith('.stream_address')) \
+                and isinstance(value, str) and value.strip() \
+                and is_xiaomi_event_stream_address(value.strip()):
+            return value.strip()
+    return None
+
+
+def cmd_camera_event_clip(server, token, entity_id, args, max_age):
+    """Download the latest motion-alert recording, but only while it is fresh.
+
+    This is recorded footage of a past event, never a current view. It is gated
+    on freshness so an unchanged alert can never be re-sent as if it were new.
+    """
+    if not args.output:
+        print("Error: --output is required for camera event-clip.", file=sys.stderr)
+        sys.exit(1)
+
+    tzinfo = resolve_ha_timezone(server, token)
+    state = refresh_camera_state(server, token, entity_id)
+    report = camera_source_report(state, tzinfo, max_age)
+
+    if not report.get('event_is_fresh'):
+        print_json(report)
+        print(
+            "Error: Refusing to download the alert recording because it is not "
+            f"fresh ({report.get('event_freshness_reason')}). No media file was "
+            "created.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    address = event_clip_address(state)
+    if not address:
+        print_json(report)
+        print(
+            "Error: This camera exposes no alert recording to download. "
+            "No media file was created.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    try:
+        output = require_new_output_path(args.output)
+        started_at = utc_now_iso()
+        details = write_event_clip(
+            address, output, args.max_width, not args.no_audio
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    result = {
+        'entity_id': entity_id,
+        'capture_kind': 'alert_recording',
+        'source_kind': report['source_kind'],
+        'is_live_view': False,
+        'event_type': report.get('event_type'),
+        'event_time_utc': report.get('event_time_utc'),
+        'event_age_seconds': report.get('event_age_seconds'),
+        'max_age_seconds': max_age,
+        'started_at': started_at,
+        'completed_at': utc_now_iso(),
+        'output': output,
+        'bytes': os.path.getsize(output),
+    }
+    result.update(details)
+    print_json(result)
+
+
 def cmd_camera(args):
     server, token = get_config(args)
+    entity_ids = list(args.entity_id or [])
+    max_age = args.max_age
+    if max_age < 0:
+        print("Error: --max-age must not be negative.", file=sys.stderr)
+        sys.exit(1)
+
+    if args.action == 'alerts':
+        tzinfo = resolve_ha_timezone(server, token)
+        if not entity_ids:
+            entity_ids = camera_entity_ids(server, token)
+        reports = [
+            camera_source_report(
+                refresh_camera_state(server, token, entity_id), tzinfo, max_age
+            )
+            for entity_id in entity_ids
+        ]
+        if args.only_fresh:
+            reports = [r for r in reports if r.get('event_is_fresh')]
+        print_json(reports)
+        return
+
+    if len(entity_ids) != 1:
+        print(
+            f"Error: camera {args.action} takes exactly one entity ID.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    entity_id = entity_ids[0]
+
+    if args.action == 'event-clip':
+        cmd_camera_event_clip(server, token, entity_id, args, max_age)
+        return
+
     if args.action in ('snapshot', 'record') and not args.output:
         print("Error: --output is required for camera snapshot/record.", file=sys.stderr)
         sys.exit(1)
     if args.action == 'record' and not 1 <= args.duration <= 3600:
         print("Error: --duration must be between 1 and 3600 seconds.", file=sys.stderr)
         sys.exit(1)
-    requested_state = refresh_camera_state(server, token, args.entity_id)
-    report = camera_source_report(requested_state)
+    tzinfo = resolve_ha_timezone(server, token)
+    requested_state = refresh_camera_state(server, token, entity_id)
+    report = camera_source_report(requested_state, tzinfo, max_age)
 
     if args.action == 'source':
         print_json(report)
         return
 
     state, report = resolve_camera_capture_source(
-        server, token, requested_state
+        server, token, requested_state, tzinfo, max_age
     )
 
     if not report['capture_allowed']:
@@ -427,7 +848,7 @@ def cmd_camera(args):
     try:
         output = require_new_output_path(args.output)
         started_at = utc_now_iso()
-        capture_entity_id = state.get('entity_id') or args.entity_id
+        capture_entity_id = state.get('entity_id') or entity_id
         stream_address = verified_live_stream_address(state)
         if args.action == 'snapshot':
             write_live_snapshot(
@@ -448,7 +869,7 @@ def cmd_camera(args):
 
     print_json({
         'entity_id': capture_entity_id,
-        'requested_entity_id': args.entity_id,
+        'requested_entity_id': entity_id,
         'capture_kind': capture_kind,
         'source_kind': report['source_kind'],
         'started_at': started_at,
@@ -858,11 +1279,24 @@ def build_parser():
 
     # camera
     p = sub.add_parser('camera', help='Inspect or capture verified-live camera media')
-    p.add_argument('action', choices=['source', 'snapshot', 'record'])
-    p.add_argument('entity_id', help='Camera entity ID')
-    p.add_argument('--output', '-o', help='New output file (required for snapshot/record)')
+    p.add_argument('action',
+                   choices=['source', 'alerts', 'event-clip', 'snapshot', 'record'])
+    p.add_argument('entity_id', nargs='*',
+                   help='Camera entity ID; alerts accepts many or none (all cameras)')
+    p.add_argument('--output', '-o',
+                   help='New output file (required for snapshot/record/event-clip)')
     p.add_argument('--duration', '-d', type=int, default=10,
                    help='Recording duration in seconds (default: 10)')
+    p.add_argument('--max-age', type=int, default=DEFAULT_ALERT_MAX_AGE_SECONDS,
+                   help='Motion alerts older than this many seconds are not fresh '
+                        f'(default: {DEFAULT_ALERT_MAX_AGE_SECONDS})')
+    p.add_argument('--only-fresh', action='store_true',
+                   help='For alerts: list only cameras with a fresh motion alert')
+    p.add_argument('--max-width', type=int, default=DEFAULT_CLIP_MAX_WIDTH,
+                   help='For event-clip: downscale wider footage to this width '
+                        f'(default: {DEFAULT_CLIP_MAX_WIDTH})')
+    p.add_argument('--no-audio', action='store_true',
+                   help='For event-clip: drop the audio track')
 
     # areas
     sub.add_parser('areas', help='List all areas')

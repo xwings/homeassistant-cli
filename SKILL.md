@@ -56,12 +56,44 @@ weather [--forecast daily|hourly] [-e entity]  # Current weather or forecast
 ### Cameras
 
 ```bash
-camera source <entity_id>                                  # Classify source as live, event_cache, or unverified
+camera source <entity_id> [--max-age 900]                  # Classify source as live, event_cache, or unverified
+camera alerts [entity_id ...] [--max-age 900] [--only-fresh]  # Report latest motion alert and its age per camera
+camera event-clip <entity_id> --output /new/path/clip.mp4 [--max-age 900] [--no-audio]
 camera snapshot <entity_id> --output /new/path/image.jpg   # Fetch a current image only from a verified-live source
 camera record <entity_id> --duration 10 --output /new/path/video.mp4
 ```
 
 Always run `camera source` immediately before camera capture or upload. Each camera command first asks Home Assistant to refresh the entity. Camera capture is fail-closed: the command exits with status 2 and creates no file when Home Assistant exposes recorded alert media or cannot verify a live source. Xiaomi MIoT `MotionCameraEntity` sources are alert recordings even when they advertise stream support; capture uses their declared parent only when that parent passes the live-source check. It never follows Xiaomi/Mi Home `stream_address` event URLs and never overwrites an existing output file.
+
+#### Alert Age
+
+Many Xiaomi/Mi Home cameras expose **no live stream at all** — their only media is the latest recorded motion alert, which Home Assistant keeps serving unchanged until the next trigger. Re-reading that source therefore returns old footage, not the current view. `camera source` and `camera alerts` report how old that alert is so a caller can discard stale ones:
+
+| Field | Meaning |
+|-------|---------|
+| `event_time_reported` | Raw device timestamp, local wall clock, no offset |
+| `event_time_utc` | Same moment resolved to absolute UTC |
+| `event_age_seconds` | Age of the alert recording at inspection time |
+| `event_is_fresh` | `event_age_seconds` is within `--max-age` (default 900 = 15 min) |
+| `age_confidence` | `resolved`, `unresolved`, `no_event`, or `clock_skew` |
+| `event_type` | Trigger kind, e.g. `PeopleMotion`, `Pass:Stay` |
+
+`motion_video_time` is a naive local timestamp, so age is computed against the timezone from Home Assistant's `/api/config`, falling back to its current UTC offset via `/api/template`. **Freshness is fail-closed**: if the timestamp cannot be resolved, is unparseable, or is in the future, `event_is_fresh` is `false`. It is metadata only and never sets `capture_allowed` — a fresh alert is still cached footage, not a live view.
+
+Use `camera alerts --only-fresh` to list just the cameras with a recent trigger. Report an alert only when `event_is_fresh` is true **and** its `event_time_utc` is newer than the last one already reported, otherwise an unchanged alert is re-sent on every poll.
+
+#### Downloading The Alert Clip
+
+`camera event-clip` saves the recorded footage of the latest motion alert. It is **recorded footage of a past event, never a current view**, and it refuses to run unless that alert is fresh — so an unchanged alert cannot be re-sent as if it were new.
+
+```bash
+camera event-clip camera.front_door --output /new/path/clip.mp4          # 15-minute window
+camera event-clip camera.front_door --output /new/path/clip.mp4 --max-age 300
+```
+
+It exits 2 and writes nothing when the alert is stale, its age is unresolved, or the camera exposes no alert recording. Success returns `capture_kind: "alert_recording"` with `is_live_view: false`, plus `event_time_utc`, `event_age_seconds`, and `segments_downloaded`/`segments_total`. Always caption the result with the event's age and never describe it as live.
+
+Each Xiaomi segment is a standalone MP4 with its own moov atom, so ffmpeg cannot read the playlist in a single pass — it stops silently after the first segment, yielding a few seconds of a much longer clip. Segments are therefore fetched individually and concatenated, then re-encoded once to H.264/AAC at `--max-width` (default 1280). That re-encode is not cosmetic: this footage is HEVC at up to 4K with a frame rate that varies between segments, which many players and chat clients reject. Check `segments_downloaded` against `segments_total` to confirm the clip is complete.
 
 Do not use `state` output, `entity_picture`, `/api/camera_proxy`, `/api/camera_proxy_stream`, or a generic `camera.record` service call to bypass this gate. Those Home Assistant paths may proxy the same latest motion-event clip. Treat `motion_video_time`, `motion_video_type`, and Xiaomi `business.smartcamera.api.io.mi.com/common/app/m3u8` URLs as alert metadata/cache, not the current view.
 
