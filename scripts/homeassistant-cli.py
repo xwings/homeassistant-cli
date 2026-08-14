@@ -78,19 +78,31 @@ def utc_now_iso():
 def classify_camera_source(state):
     """Classify whether a camera entity exposes current or recorded media."""
     attrs = state.get('attributes') or {}
-    stream_address = attrs.get('stream_address') or ''
-    parsed = urlparse(stream_address) if stream_address else None
-    stream_host = (parsed.hostname or '').lower() if parsed else ''
-    stream_path = (parsed.path or '').lower() if parsed else ''
-    known_xiaomi_event_url = (
-        (
-            stream_host == 'smartcamera.api.io.mi.com'
-            or stream_host.endswith('.smartcamera.api.io.mi.com')
-        )
-        and ('/common/app/m3u8' in stream_path or '/alarm/' in stream_path)
+    stream_addresses = []
+    for key, value in attrs.items():
+        if (key == 'stream_address' or key.endswith('.stream_address')) \
+                and isinstance(value, str) and value.strip():
+            stream_addresses.append((key, value.strip()))
+
+    event_stream_found = any(
+        is_xiaomi_event_stream_address(address)
+        for _, address in stream_addresses
+    )
+    motion_entity = str(attrs.get('entity_class') or '').lower() \
+        == 'motioncameraentity'
+    motion_metadata = any(
+        attrs.get(key) not in (None, '')
+        for key in ('motion_video_time', 'motion_video_type', 'motion_video_latest')
+    )
+    explicit_live_stream = any(
+        is_explicit_live_stream_address(key, address)
+        for key, address in stream_addresses
     )
 
-    if known_xiaomi_event_url:
+    # Xiaomi MIoT's MotionCameraEntity advertises CameraEntityFeature.STREAM,
+    # but its stream_source() deliberately returns the latest alert recording.
+    # Some versions expose only the motion metadata, not the event URL.
+    if event_stream_found or motion_entity or (motion_metadata and not explicit_live_stream):
         return {
             'source_kind': 'event_cache',
             'capture_allowed': False,
@@ -117,6 +129,55 @@ def classify_camera_source(state):
     }
 
 
+def is_xiaomi_event_stream_address(address):
+    """Return whether an address is a known Xiaomi alert-recording endpoint."""
+    parsed = urlparse(address)
+    stream_host = (parsed.hostname or '').lower()
+    stream_path = (parsed.path or '').lower()
+    return (
+        (
+            stream_host == 'smartcamera.api.io.mi.com'
+            or stream_host.endswith('.smartcamera.api.io.mi.com')
+        )
+        and ('/common/app/m3u8' in stream_path or '/alarm/' in stream_path)
+    )
+
+
+def is_explicit_live_stream_address(attribute, address):
+    """Recognize a source address that is distinct from motion-event media."""
+    if is_xiaomi_event_stream_address(address):
+        return False
+    parsed = urlparse(address)
+    if parsed.scheme.lower() in ('rtsp', 'rtsps', 'rtmp', 'rtmps'):
+        return True
+    # Xiaomi MIoT live actions use a service-qualified property such as
+    # camera_stream_for_google_home.stream_address. Its event camera uses the
+    # unqualified stream_address attribute instead.
+    return attribute != 'stream_address' and attribute.endswith('.stream_address')
+
+
+def verified_live_stream_address(state):
+    """Return an explicit live address without including it in command output."""
+    attrs = state.get('attributes') or {}
+    for key, value in attrs.items():
+        if (key == 'stream_address' or key.endswith('.stream_address')) \
+                and isinstance(value, str) and value.strip() \
+                and is_explicit_live_stream_address(key, value.strip()):
+            return value.strip()
+    return None
+
+
+def live_parent_entity_id(state):
+    """Return an integration-declared parent that may provide the live view."""
+    attrs = state.get('attributes') or {}
+    if str(attrs.get('entity_class') or '').lower() != 'motioncameraentity':
+        return None
+    parent = attrs.get('parent_entity_id')
+    if isinstance(parent, str) and parent.startswith('camera.'):
+        return parent
+    return None
+
+
 def camera_source_report(state):
     """Build a redacted camera-source report suitable for automation."""
     attrs = state.get('attributes') or {}
@@ -131,7 +192,31 @@ def camera_source_report(state):
         report['event_time'] = attrs.get('motion_video_time')
     if attrs.get('motion_video_type'):
         report['event_type'] = attrs.get('motion_video_type')
+    parent_entity_id = live_parent_entity_id(state)
+    if parent_entity_id:
+        report['live_candidate_entity_id'] = parent_entity_id
     return report
+
+
+def resolve_camera_capture_source(server, token, state):
+    """Use a declared live parent instead of a Xiaomi motion-event subcamera."""
+    report = camera_source_report(state)
+    if report['capture_allowed']:
+        return state, report
+
+    parent_entity_id = live_parent_entity_id(state)
+    if not parent_entity_id:
+        return state, report
+
+    parent_state = refresh_camera_state(server, token, parent_entity_id)
+    parent_report = camera_source_report(parent_state)
+    if not parent_report['capture_allowed']:
+        report['live_candidate_source_kind'] = parent_report['source_kind']
+        report['live_candidate_reason'] = parent_report['reason']
+        return state, report
+
+    parent_report['resolved_from_entity_id'] = state.get('entity_id')
+    return parent_state, parent_report
 
 
 def refresh_camera_state(server, token, entity_id):
@@ -171,8 +256,10 @@ def publish_new_capture(temporary, output):
         raise RuntimeError(f"Camera capture was published but cleanup failed: {exc}")
 
 
-def camera_stream_input(server, token, entity_id):
-    """Build a cache-busted authenticated Home Assistant camera stream input."""
+def camera_stream_input(server, token, entity_id, stream_address=None):
+    """Build an ffmpeg input for an explicit source or Home Assistant proxy."""
+    if stream_address:
+        return stream_address, None
     query = urlencode({'_ha_cli_nonce': uuid.uuid4().hex})
     url = f"{server}/api/camera_proxy_stream/{entity_id}?{query}"
     headers = (
@@ -183,7 +270,7 @@ def camera_stream_input(server, token, entity_id):
     return url, headers
 
 
-def write_live_snapshot(server, token, entity_id, output):
+def write_live_snapshot(server, token, entity_id, output, stream_address=None):
     """Extract one frame from a camera that passed live-source validation."""
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
@@ -192,12 +279,15 @@ def write_live_snapshot(server, token, entity_id, output):
     temporary = os.path.join(
         os.path.dirname(output), f".ha-camera-{uuid.uuid4().hex}{suffix}"
     )
-    url, headers = camera_stream_input(server, token, entity_id)
+    url, headers = camera_stream_input(server, token, entity_id, stream_address)
     command = [
         ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
-        '-headers', headers, '-i', url, '-frames:v', '1', '-q:v', '2',
-        '-y', temporary,
     ]
+    if headers:
+        command.extend(['-headers', headers])
+    command.extend([
+        '-i', url, '-frames:v', '1', '-q:v', '2', '-y', temporary,
+    ])
     try:
         try:
             result = subprocess.run(
@@ -221,7 +311,8 @@ def write_live_snapshot(server, token, entity_id, output):
                 pass
 
 
-def write_live_recording(server, token, entity_id, output, duration):
+def write_live_recording(server, token, entity_id, output, duration,
+                         stream_address=None):
     """Record a camera stream after it passed source validation."""
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
@@ -230,13 +321,17 @@ def write_live_recording(server, token, entity_id, output, duration):
     temporary = os.path.join(
         os.path.dirname(output), f".ha-camera-{uuid.uuid4().hex}{suffix}"
     )
-    url, headers = camera_stream_input(server, token, entity_id)
+    url, headers = camera_stream_input(server, token, entity_id, stream_address)
     command = [
         ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
-        '-headers', headers, '-i', url, '-t', str(duration), '-an',
+    ]
+    if headers:
+        command.extend(['-headers', headers])
+    command.extend([
+        '-i', url, '-t', str(duration), '-an',
         '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart', '-y', temporary,
-    ]
+    ])
     try:
         try:
             result = subprocess.run(
@@ -309,12 +404,16 @@ def cmd_camera(args):
     if args.action == 'record' and not 1 <= args.duration <= 3600:
         print("Error: --duration must be between 1 and 3600 seconds.", file=sys.stderr)
         sys.exit(1)
-    state = refresh_camera_state(server, token, args.entity_id)
-    report = camera_source_report(state)
+    requested_state = refresh_camera_state(server, token, args.entity_id)
+    report = camera_source_report(requested_state)
 
     if args.action == 'source':
         print_json(report)
         return
+
+    state, report = resolve_camera_capture_source(
+        server, token, requested_state
+    )
 
     if not report['capture_allowed']:
         print_json(report)
@@ -328,11 +427,18 @@ def cmd_camera(args):
     try:
         output = require_new_output_path(args.output)
         started_at = utc_now_iso()
+        capture_entity_id = state.get('entity_id') or args.entity_id
+        stream_address = verified_live_stream_address(state)
         if args.action == 'snapshot':
-            write_live_snapshot(server, token, args.entity_id, output)
+            write_live_snapshot(
+                server, token, capture_entity_id, output, stream_address
+            )
             capture_kind = 'current_snapshot'
         elif args.action == 'record':
-            write_live_recording(server, token, args.entity_id, output, args.duration)
+            write_live_recording(
+                server, token, capture_entity_id, output, args.duration,
+                stream_address,
+            )
             capture_kind = 'live_recording'
         else:
             raise RuntimeError(f"Unsupported camera action: {args.action}")
@@ -341,7 +447,8 @@ def cmd_camera(args):
         sys.exit(1)
 
     print_json({
-        'entity_id': args.entity_id,
+        'entity_id': capture_entity_id,
+        'requested_entity_id': args.entity_id,
         'capture_kind': capture_kind,
         'source_kind': report['source_kind'],
         'started_at': started_at,

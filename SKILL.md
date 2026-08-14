@@ -5,13 +5,13 @@ description: >
   Camera commands reject cached alert footage and capture only sources verified as live.
 license: MIT
 homepage: https://github.com/xwings/py-homeassistant-cli
-compatibility: Requires Python 3.6+ and network access to Home Assistant. Camera video recording also requires ffmpeg.
+compatibility: Requires Python 3.6+ and network access to Home Assistant. Camera capture also requires ffmpeg.
 metadata: {"author": "xwings", "openclaw": { env: ["HA_URL", "HA_TOKEN"],"bins": ["python3 {baseDir}/scripts/homeassistant-cli.py"]}}
 ---
 
 # Home Assistant Skill
 
-Control smart home devices via the Home Assistant REST API using the Python CLI tool at `{baseDir}/scripts/homeassistant-cli.py`. Core commands use only the Python standard library; camera video recording also requires `ffmpeg`.
+Control smart home devices via the Home Assistant REST API using the Python CLI tool at `{baseDir}/scripts/homeassistant-cli.py`. Core commands use only the Python standard library; camera capture also requires `ffmpeg`.
 
 ## Setup
 
@@ -61,7 +61,7 @@ camera snapshot <entity_id> --output /new/path/image.jpg   # Fetch a current ima
 camera record <entity_id> --duration 10 --output /new/path/video.mp4
 ```
 
-Always run `camera source` immediately before camera capture or upload. Each camera command first asks Home Assistant to refresh the entity. Camera capture is fail-closed: the command exits with status 2 and creates no file when Home Assistant exposes recorded alert media or cannot verify a live source. It never follows Xiaomi/Mi Home `stream_address` event URLs and never overwrites an existing output file.
+Always run `camera source` immediately before camera capture or upload. Each camera command first asks Home Assistant to refresh the entity. Camera capture is fail-closed: the command exits with status 2 and creates no file when Home Assistant exposes recorded alert media or cannot verify a live source. Xiaomi MIoT `MotionCameraEntity` sources are alert recordings even when they advertise stream support; capture uses their declared parent only when that parent passes the live-source check. It never follows Xiaomi/Mi Home `stream_address` event URLs and never overwrites an existing output file.
 
 Do not use `state` output, `entity_picture`, `/api/camera_proxy`, `/api/camera_proxy_stream`, or a generic `camera.record` service call to bypass this gate. Those Home Assistant paths may proxy the same latest motion-event clip. Treat `motion_video_time`, `motion_video_type`, and Xiaomi `business.smartcamera.api.io.mi.com/common/app/m3u8` URLs as alert metadata/cache, not the current view.
 

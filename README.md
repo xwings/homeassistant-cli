@@ -1,6 +1,6 @@
 # py-homeassistant-cli
 
-A Python CLI tool to control Home Assistant devices and automations via the REST API. Core commands use only Python 3.6+ standard library; camera video recording also requires `ffmpeg`.
+A Python CLI tool to control Home Assistant devices and automations via the REST API. Core commands use only Python 3.6+ standard library; camera capture also requires `ffmpeg`.
 
 ## Setup
 
@@ -97,6 +97,8 @@ python3 scripts/homeassistant-cli.py service light turn_off --data '{"entity_id"
 python3 scripts/homeassistant-cli.py camera source camera.front_door
 python3 scripts/homeassistant-cli.py camera record camera.front_door --duration 10 --output /tmp/front-door.mp4
 ```
+
+Xiaomi MIoT motion-event camera entities expose the latest alert as a stream. Camera capture recognizes those entities and uses their declared parent camera only when the parent exposes a live source; otherwise it exits without creating a file.
 
 ## License
 
